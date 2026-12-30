@@ -9,6 +9,7 @@ import invoice_mail
 import email_templates
 import booking_import
 import microsoft_graph
+import user_accounts as accounts
 BASE=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR','/data')); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'invoices.sqlite3'
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS invoices (number INTEGER PRIMARY KEY, token TEXT UNIQ
     c.execute('INSERT OR IGNORE INTO settings VALUES (1,?,1)',(json.dumps(DEFAULTS),))
     invoice_mail.migrate(c)
     booking_import.migrate(c)
+    accounts.migrate(c)
 def clean(value,limit=2000):
     if not isinstance(value,str) or len(value)>limit: raise ValueError('Invalid or overlong text field.')
     return value.strip()
@@ -116,9 +118,11 @@ def contact_payment_terms(c,data):
     except OverflowError:
         raise ValueError('The calculated due date falls outside the supported date range.')
 
-def validate_venues(c,data,create=False):
+def validate_venues(c,data,create=False,actor=None):
     contact=c.execute("SELECT id FROM contacts WHERE kind='customer' AND name=?",(data['customer'],)).fetchone()
     contact_id=contact['id'] if contact else None
+    allow_all=accounts.own_business(c,contact)
+    regular=actor is not None and actor['role']!='admin'
     drafts={}
     for line in data['lines']:
         inline=line.pop('new_venue',None)
@@ -139,9 +143,12 @@ def validate_venues(c,data,create=False):
                 c.execute("INSERT INTO contacts(id,kind,name,address,assigned_contact_id) VALUES(?,'venue',?,?,?)",(identifier,name,address,contact_id))
                 line['venue_id']=identifier
             if create:c.execute('UPDATE contacts SET has_assigned_venues=1 WHERE id=?',(contact_id,))
-        if 'venue_id' not in line:continue  # Preserve support for older API clients.
+            elif 'venue_id' not in line:continue
+        if 'venue_id' not in line:
+            if regular:raise ValueError('Choose a saved venue for this customer.')
+            continue  # Legacy/admin booking imports may use reviewed venue text.
         venue=c.execute("SELECT * FROM contacts WHERE kind='venue' AND id=?",(line['venue_id'],)).fetchone()
-        if not venue or venue['assigned_contact_id'] not in (None,contact_id):
+        if not venue or not (allow_all or venue['assigned_contact_id']==contact_id or not regular and venue['assigned_contact_id'] is None):
             raise ValueError('A selected venue is not available for this contact. Refresh and choose another venue.')
         line['venue']=venue['name']+(', '+venue['address'] if venue['address'] else '')
 
@@ -186,31 +193,40 @@ def saved_result(identifier,number,pdf,email=None):
     if warning:result['warning']=warning
     return result
 
-def save_invoice(c,raw):
+def save_invoice(c,raw,actor=None):
+    actor=actor or accounts.admin(c)
+    if not actor:raise ValueError('Complete administrator account setup before creating invoices.')
     token=clean(raw.get('token',''),100)
     if not token:raise ValueError('Missing save token')
     data=invoice(raw)
+    contact=c.execute("SELECT * FROM contacts WHERE kind='customer' AND name=?",(data['customer'],)).fetchone()
+    if actor['role']!='admin':
+        if contact is None:raise ValueError('Choose a saved invoice contact.')
+        data.update(customer_address=contact['address'],customer_contact_name=contact['contact_name'],customer_email=contact['email'])
     recipient=invoice_mail.requested_contact(c,raw,data)
     contact_payment_terms(c,data)
-    validate_venues(c,data,create=True)
-    s=c.execute('SELECT * FROM settings').fetchone()
-    contact=c.execute("SELECT * FROM contacts WHERE kind='customer' AND name=?",(data['customer'],)).fetchone()
-    separate=contact is not None and bool(contact['separate_numbering'])
-    n=contact['next_invoice_number'] if separate else s['next_number']
-    prefix=contact['invoice_prefix'] if separate else ''
+    validate_venues(c,data,create=True,actor=actor)
+    system=c.execute('SELECT * FROM settings').fetchone()
+    special=actor['role']!='admin' and accounts.own_business(c,contact)
+    separate=not special and contact is not None and bool(contact['separate_numbering'])
+    n=actor['dad_next'] if special else contact['next_invoice_number'] if separate else system['next_number']
+    base_prefix=contact['invoice_prefix'] if separate else ''
+    prefix=actor['prefix']+base_prefix
     display=f'{prefix}{n:04d}'
-    if c.execute('SELECT 1 FROM invoices WHERE display_number=?',(display,)).fetchone():
-        raise ValueError('This invoice number already exists. Change the prefix or next number.')
+    if c.execute('SELECT 1 FROM invoices WHERE display_number=?',(display,)).fetchone():raise ValueError('This invoice number already exists. Ask the administrator to check the prefix/counter.')
     identifier=c.execute('SELECT COALESCE(MAX(number),0)+1 FROM invoices').fetchone()[0]
-    pdf=generate(data,json.loads(s['body']),display)
-    c.execute('INSERT INTO invoices(number,token,body,settings,pdf,display_number,sequence_number,contact_id,number_prefix) VALUES (?,?,?,?,?,?,?,?,?)',(identifier,token,json.dumps(data),s['body'],pdf,display,n,contact['id'] if separate else None,prefix))
-    if recipient is not None:
-        invoice_mail.queue(c,identifier,recipient,pdf,time.time())
-    if separate:
-        c.execute('UPDATE contacts SET next_invoice_number=? WHERE id=?',(n+1,contact['id']))
-    else:
-        c.execute('UPDATE settings SET next_number=? WHERE id=1',(n+1,))
+    settings=accounts.issuer(c,actor)
+    pdf=generate(data,settings,display)
+    c.execute('INSERT INTO invoices(number,token,body,settings,pdf,display_number,sequence_number,contact_id,number_prefix) VALUES (?,?,?,?,?,?,?,?,?)',
+        (identifier,token,json.dumps(data),json.dumps(settings),pdf,display,n,contact['id'] if separate else None,prefix))
+    c.execute('INSERT INTO invoice_ownership VALUES(?,?,?,?,?)',(identifier,actor['id'],'own_business' if special else 'client' if separate else 'main',base_prefix,actor['prefix']))
+    if recipient is not None:invoice_mail.queue(c,identifier,recipient,pdf,time.time())
+    if special:c.execute('UPDATE users SET dad_next=dad_next+1 WHERE id=?',(actor['id'],))
+    elif separate:c.execute('UPDATE contacts SET next_invoice_number=? WHERE id=?',(n+1,contact['id']))
+    else:c.execute('UPDATE settings SET next_number=? WHERE id=1',(n+1,))
+    accounts.audit(c,'invoice_created',actor['id'],identifier)
     return identifier,display,pdf
+
 
 def booking_reference(c,identifier):
     row=c.execute('SELECT reference FROM booking_invoices WHERE invoice_id=?',(identifier,)).fetchone()
@@ -286,32 +302,85 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self,status,body,kind='application/json',name=None):
         if kind=='application/json':body=json.dumps(body).encode()
         self.send_response(status); self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Frame-Options','DENY')
+        if getattr(self,'auth_cookie',None):self.send_header('Set-Cookie',self.auth_cookie);self.auth_cookie=None
         if name:self.send_header('Content-Disposition',f'attachment; filename="{name}"')
         self.end_headers();self.wfile.write(body)
+    def identity(self,csrf=False):
+        with connection() as c:
+            actor=accounts.require(c,self.headers,csrf)
+            c.execute('UPDATE user_sessions SET seen=? WHERE token_hash=?',(time.time(),accounts.hashed(accounts.token_from(self.headers))))
+            return actor
     def do_GET(self):
         path=urlparse(self.path).path
-        if path in ('/','/app.js','/style.css','/email_editor.js'):
-            file={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/email_editor.js':'email_editor.js'}[path]
-            return self.reply(200,(BASE/'static'/file).read_bytes(),{'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8','/email_editor.js':'text/javascript; charset=utf-8'}[path])
-        if path=='/api/venues/csv-template':return self.reply(200,b'Venue name,Address,Company name\r\n','text/csv; charset=utf-8','venue-import-template.csv')
+        if path in ('/login','/auth/link','/auth.js','/style.css'):
+            file={'/login':'auth.html','/auth/link':'auth.html','/auth.js':'auth.js','/style.css':'style.css'}[path]
+            return self.reply(200,(BASE/'static'/file).read_bytes(),'text/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8' if path.endswith('.css') else 'text/html; charset=utf-8')
         if path=='/health':
-            invoice_mail.kick(connection)
-            return self.reply(200,{'status':'ok'})
+            invoice_mail.kick(connection);accounts.kick(connection)
+            return self.reply(200,{'status':'ok','version':(BASE/'VERSION').read_text().strip()})
+        if path=='/api/auth/state':
+            try:
+                with connection() as c:
+                    c.execute('BEGIN IMMEDIATE');accounts.rate(c,'public_auth','',120,60)
+                    state,self.auth_cookie=accounts.public_state(c,self.headers)
+                return self.reply(200,state)
+            except accounts.AccessError as error:return self.reply(error.status,{'error':str(error)})
+        try:
+            actor=self.identity()
+            if path in ('/','/app.js','/email_editor.js','/users.js'):
+                file={'/':'index.html','/app.js':'app.js','/email_editor.js':'email_editor.js','/users.js':'users.js'}[path]
+                return self.reply(200,(BASE/'static'/file).read_bytes(),'text/html; charset=utf-8' if path=='/' else 'text/javascript; charset=utf-8')
+            with connection() as c:
+                if path=='/api/users':
+                    accounts.require_admin(actor)
+                    return self.reply(200,{'users':[accounts.public_user(c,dict(r)) for r in c.execute('SELECT * FROM users ORDER BY id')],
+                        'business_contact_id':c.execute('SELECT business_contact_id FROM user_config').fetchone()[0],
+                        'audit':[dict(r) for r in c.execute('SELECT * FROM account_audit ORDER BY id DESC LIMIT 100')],
+                        'mail':[dict(r) for r in c.execute('SELECT user_id,state,expires FROM account_mail ORDER BY rowid DESC LIMIT 100')]})
+                if path=='/api/state':
+                    system=c.execute('SELECT * FROM settings').fetchone();admin=actor['role']=='admin'
+                    usersettings=accounts.issuer(c,actor)
+                    invoices=[]
+                    for row in c.execute('SELECT i.* FROM invoices i LEFT JOIN invoice_ownership o ON o.invoice_id=i.number WHERE ? OR o.user_id=? ORDER BY i.number DESC',(int(admin),actor['id'])):
+                        ownership=c.execute('SELECT user_id FROM invoice_ownership WHERE invoice_id=?',(row['number'],)).fetchone()
+                        invoices.append(dict(**json.loads(row['body']),id=row['number'],number=row['display_number'],created=row['created'],
+                            owner_id=ownership['user_id'] if ownership else None,email=invoice_mail.status(c,row['number']),booking_reference=booking_reference(c,row['number'])))
+                    response={'user':{k:actor[k] for k in ('id','email','role','prefix','dad_next')},
+                        'access':{'business_contact_id':c.execute('SELECT business_contact_id FROM user_config').fetchone()[0]},
+                        'branding':{'business_name':usersettings.get('business','')},'settings':usersettings,
+                        'smtp':invoice_mail.configuration_status() if admin else {'configured':invoice_mail.configuration_status()['configured'],'message':'Email uses the administrator’s connected sending account.'},
+                        'next':f"{system['next_number']:04d}",'contacts':[dict(r) for r in c.execute('SELECT * FROM contacts ORDER BY name')],'invoices':invoices}
+                    if admin:response.update(microsoft=microsoft_status(),email_template=email_templates.get(c),email_template_defaults={'subject':email_templates.DEFAULT_SUBJECT,'html':email_templates.DEFAULT_HTML},email_fields=email_templates.FIELDS)
+                    return self.reply(200,response)
+                match=re.fullmatch(r'/api/invoices/(\d+)/pdf',path)
+                if match:
+                    identifier=int(match[1])
+                    if not accounts.owns(c,actor,identifier):raise accounts.AccessError('Invoice not found.',404)
+                    row=c.execute('SELECT pdf,display_number FROM invoices WHERE number=?',(identifier,)).fetchone()
+                    if row:return self.reply(200,row['pdf'],'application/pdf',f"{row['display_number']} Invoice.pdf")
+                if path=='/api/venues/csv-template':
+                    accounts.require_admin(actor);return self.reply(200,b'Venue name,Address,Company name\r\n','text/csv; charset=utf-8','venue-import-template.csv')
+                if path=='/api/backup':
+                    accounts.require_admin(actor)
+                    with tempfile.TemporaryDirectory() as temporary:
+                        target=Path(temporary)/'backup.sqlite3'
+                        with sqlite3.connect(target) as out:c.backup(out)
+                        return self.reply(200,target.read_bytes(),'application/octet-stream','no-alias-backup.sqlite3')
+            return self.reply(404,{'error':'Not found'})
+        except accounts.AccessError as error:
+            if path=='/':
+                self.send_response(303);self.send_header('Location','/login');self.end_headers();return
+            return self.reply(error.status,{'error':str(error)})
+    def auth_post(self,path,raw):
         with connection() as c:
-            if path=='/api/state':
-                s=c.execute('SELECT * FROM settings').fetchone()
-                return self.reply(200,{'branding':{'business_name':os.getenv('BUSINESS_NAME','').strip()},'settings':json.loads(s['body']),'smtp':invoice_mail.configuration_status(),'microsoft':microsoft_status(),'email_template':email_templates.get(c),'email_template_defaults':{'subject':email_templates.DEFAULT_SUBJECT,'html':email_templates.DEFAULT_HTML},'email_fields':email_templates.FIELDS,'next':f"{s['next_number']:04d}",'contacts':[dict(r) for r in c.execute('SELECT * FROM contacts ORDER BY name')], 'invoices':[dict(**json.loads(r['body']),id=r['number'],number=r['display_number'],created=r['created'],email=invoice_mail.status(c,r['number']),booking_reference=booking_reference(c,r['number'])) for r in c.execute('SELECT number,display_number,body,created FROM invoices ORDER BY number DESC')]})
-            m=re.fullmatch(r'/api/invoices/(\d+)/pdf',path)
-            if m:
-                r=c.execute('SELECT pdf,display_number FROM invoices WHERE number=?',(int(m[1]),)).fetchone()
-                if r:return self.reply(200,r['pdf'],'application/pdf',f"{r['display_number']} Invoice.pdf")
-            if path=='/api/backup':
-                import tempfile
-                with tempfile.TemporaryDirectory() as t:
-                    target=Path(t)/'backup.sqlite3'
-                    with sqlite3.connect(target) as out:c.backup(out)
-                    return self.reply(200,target.read_bytes(),'application/octet-stream','no-alias-backup.sqlite3')
-        self.reply(404,{'error':'Not found'})
+            c.execute('BEGIN IMMEDIATE')
+            try:result,self.auth_cookie=accounts.auth_action(c,self.headers,path,raw)
+            except (accounts.AccessError,ValueError) as error:
+                c.commit();return self.reply(error.status if isinstance(error,accounts.AccessError) else 400,{'error':str(error)})
+        accounts.kick(connection)
+        return self.reply(200,result)
+
     def booking_api(self,path):
         if self.headers.get('Origin') or not booking_import.authorized(self.headers.get('Authorization')):
             return self.reply(403,{'error':'Booking integration authorization required.'})
@@ -374,6 +443,11 @@ class Handler(BaseHTTPRequestHandler):
             limit=2*1024*1024 if path in ('/api/venues/csv-preview','/api/venues/csv-import') else 65536
             if not 0<size<=limit:raise ValueError('Invalid request size')
             raw=json.loads(self.rfile.read(size))
+            if not isinstance(raw,dict):raise ValueError('Submit a JSON object.')
+            if path.startswith('/api/auth/'):return self.auth_post(path.removeprefix('/api/auth/'),raw)
+            actor=self.identity(csrf=True)
+            if path not in ('/api/invoices','/api/preview','/api/invoices/email-retry','/api/contacts'):
+                accounts.require_admin(actor)
             if path.startswith('/api/microsoft/'):
                 if os.getenv('EMAIL_PROVIDER','smtp').strip().lower()!='microsoft_graph':
                     raise ValueError('Set EMAIL_PROVIDER=microsoft_graph in the container to use Microsoft sign-in.')
@@ -386,23 +460,27 @@ class Handler(BaseHTTPRequestHandler):
                     if raw.get('confirmed') is not True:raise ValueError('Confirm the Microsoft account action.')
                     with connection() as c:
                         c.execute('BEGIN IMMEDIATE')
-                        if c.execute("SELECT COUNT(*) FROM invoice_mail WHERE status IN ('pending','sending')").fetchone()[0]:
+                        if (c.execute("SELECT COUNT(*) FROM invoice_mail WHERE status IN ('pending','sending')").fetchone()[0]+c.execute("SELECT COUNT(*) FROM account_mail WHERE state IN ('pending','sending')").fetchone()[0]):
                             raise ValueError('Wait for queued or sending invoice emails to finish before changing the Microsoft connection.')
                         result=microsoft_graph.disconnect() if path.endswith('/disconnect') else microsoft_graph.confirm(identifier,owner,raw.get('username'))
                     return self.reply(200,result)
                 return self.reply(404,{'error':'Not found'})
             with connection() as c:
+                c.execute('BEGIN IMMEDIATE')
+                actor=accounts.require(c,self.headers,True)
+                if path not in ('/api/invoices','/api/preview','/api/invoices/email-retry','/api/contacts'):accounts.require_admin(actor)
+                if path=='/api/users':
+                    accounts.manage(c,actor,raw,DEFAULTS);c.commit();accounts.kick(connection)
+                    return self.reply(200,{'ok':True})
                 if path=='/api/email-template/clean':
                     return self.reply(200,{'html':email_templates.clean_html(raw.get('html'))})
                 if path=='/api/email-template/preview':
                     return self.reply(200,email_templates.preview(raw.get('subject'),raw.get('html')))
                 if path=='/api/email-template':
-                    c.execute('BEGIN IMMEDIATE')
                     template=email_templates.save(c,raw)
                     c.commit()
                     return self.reply(200,template)
                 if path in ('/api/venues/csv-preview','/api/venues/csv-import'):
-                    if path.endswith('csv-import'):c.execute('BEGIN IMMEDIATE')
                     plan=venue_csv_plan(c,raw.get('csv',''))
                     if path.endswith('csv-preview'):return self.reply(200,plan)
                     if not plan['can_import']:raise ValueError('Fix all CSV errors before importing. No venues were changed.')
@@ -418,16 +496,15 @@ class Handler(BaseHTTPRequestHandler):
                     c.commit()
                     return self.reply(200,{'counts':plan['counts']})
                 if path=='/api/invoices/email-retry':
-                    c.execute('BEGIN IMMEDIATE')
                     identifier=raw.get('id')
                     if type(identifier) is not int:raise ValueError('Choose a valid saved invoice.')
+                    if not accounts.owns(c,actor,identifier):raise accounts.AccessError('Invoice not found.',404)
                     invoice_mail.retry(c,identifier,raw.get('recipient'),raw.get('confirmed'),time.time())
                     c.commit()
                     invoice_mail.kick(connection)
                     return self.reply(200,{'email':invoice_mail.status(c,identifier)})
                 if path=='/api/invoices/remove-latest-test':
                     identifier=int(raw.get('id',raw.get('number',0)))
-                    c.execute('BEGIN IMMEDIATE')
                     latest=c.execute('SELECT * FROM invoices ORDER BY number DESC LIMIT 1').fetchone()
                     if latest is None or identifier != latest['number']:
                         raise ValueError('Only the latest saved invoice can be removed. Refresh History.')
@@ -437,15 +514,21 @@ class Handler(BaseHTTPRequestHandler):
                     if mail and mail['status'] in ('sending','uncertain'):
                         raise ValueError('An invoice currently sending or with uncertain delivery cannot be removed as a test invoice or have its number reused.')
                     sequence=latest['sequence_number']
-                    if latest['contact_id'] is None:
+                    ownership=c.execute('SELECT * FROM invoice_ownership WHERE invoice_id=?',(identifier,)).fetchone()
+                    if ownership and ownership['counter_kind']=='own_business':
+                        owner=c.execute('SELECT * FROM users WHERE id=?',(ownership['user_id'],)).fetchone()
+                        if not owner or owner['prefix']!=ownership['user_prefix'] or owner['dad_next']!=sequence+1:raise ValueError('The user counter changed. It cannot be reset automatically.')
+                        c.execute('UPDATE users SET dad_next=? WHERE id=?',(sequence,owner['id']))
+                    elif latest['contact_id'] is None:
                         current=c.execute('SELECT next_number FROM settings WHERE id=1').fetchone()[0]
                         if current!=sequence+1:raise ValueError('The counter has changed since this invoice. It cannot be reset automatically.')
                         c.execute('UPDATE settings SET next_number=? WHERE id=1',(sequence,))
                     else:
                         contact=c.execute('SELECT * FROM contacts WHERE id=?',(latest['contact_id'],)).fetchone()
-                        if not contact or contact['invoice_prefix']!=latest['number_prefix'] or contact['next_invoice_number']!=sequence+1:
+                        if not contact or contact['invoice_prefix']!=(ownership['base_prefix'] if ownership else latest['number_prefix']) or contact['next_invoice_number']!=sequence+1:
                             raise ValueError('The contact counter has changed since this invoice. It cannot be reset automatically.')
                         c.execute('UPDATE contacts SET next_invoice_number=? WHERE id=?',(sequence,latest['contact_id']))
+                    c.execute('DELETE FROM invoice_ownership WHERE invoice_id=?',(identifier,))
                     c.execute('DELETE FROM invoice_email_content WHERE invoice_id=?',(identifier,))
                     c.execute('DELETE FROM invoice_mail_attempts WHERE invoice_id=?',(identifier,))
                     c.execute('DELETE FROM invoice_mail WHERE invoice_id=?',(identifier,))
@@ -457,11 +540,11 @@ class Handler(BaseHTTPRequestHandler):
                     if warning:result['warning']=warning
                     return self.reply(200,result)
                 if path=='/api/contacts/delete':
-                    c.execute('BEGIN IMMEDIATE')
                     entry=c.execute('SELECT * FROM contacts WHERE id=?',(int(raw.get('id',0)),)).fetchone()
                     if not entry:raise ValueError('This contact or venue no longer exists.')
                     if raw.get('confirm_name')!=entry['name'] or raw.get('confirmed') is not True:
                         raise ValueError('Both deletion confirmations are required.')
+                    if accounts.own_business(c,entry):raise ValueError('Choose a different own-business contact in Users before deleting this contact.')
                     if entry['kind']=='customer':
                         c.execute("UPDATE contacts SET assigned_contact_id=NULL WHERE kind='venue' AND assigned_contact_id=?",(entry['id'],))
                     c.execute('INSERT OR IGNORE INTO retired_contact_ids(id) VALUES(?)',(entry['id'],))
@@ -474,8 +557,13 @@ class Handler(BaseHTTPRequestHandler):
                     contact_name=clean(raw.get('contact_name',''),200) if kind=='customer' else ''
                     email=clean(raw.get('email',''),254) if kind=='customer' else ''
                     if email:email=invoice_mail.address(email)
-                    c.execute('BEGIN IMMEDIATE')
+                    if actor['role']!='admin':
+                        if raw.get('id') is not None or c.execute('SELECT 1 FROM contacts WHERE kind=? AND lower(name)=lower(?)',(kind,name)).fetchone():
+                            raise accounts.AccessError('Ask the administrator to edit an existing contact or venue.',403)
+                        if kind=='customer':
+                            raw={**raw,'separate_numbering':False,'invoice_prefix':'','next_invoice_number':1,'payment_term_days':None,'has_assigned_venues':False,'assigned_venue_ids':[]}
                     if kind=='venue':
+                        if actor['role']!='admin' and type(raw.get('assigned_contact_id')) is not int:raise ValueError('Choose the customer for this venue.')
                         result=save_venue(c,raw)
                         c.commit()
                         return self.reply(200,result)
@@ -491,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
                         conflict=c.execute('SELECT id FROM contacts WHERE id!=? AND separate_numbering=1 AND invoice_prefix=?',(contact_id,prefix)).fetchone()
                         used=c.execute('SELECT number FROM invoices WHERE number_prefix=? AND (contact_id IS NULL OR contact_id!=?)',(prefix,contact_id)).fetchone()
                         if conflict or used:raise ValueError('This prefix is already used by another contact. Choose a different prefix.')
-                        last=c.execute('SELECT COALESCE(MAX(sequence_number),0) FROM invoices WHERE contact_id=? AND number_prefix=?',(contact_id,prefix)).fetchone()[0]
+                        last=c.execute('SELECT COALESCE(MAX(sequence_number),0) FROM invoices WHERE contact_id=? AND (number_prefix=? OR number IN (SELECT invoice_id FROM invoice_ownership WHERE base_prefix=?))',(contact_id,prefix,prefix)).fetchone()[0]
                         if next_number<=last:raise ValueError('Next number must be higher than saved invoices for this contact and prefix.')
                     c.execute('INSERT INTO contacts(id,kind,name,address,contact_name,email,separate_numbering,invoice_prefix,next_invoice_number) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,name) DO UPDATE SET address=excluded.address, contact_name=excluded.contact_name, email=excluded.email, separate_numbering=excluded.separate_numbering, invoice_prefix=excluded.invoice_prefix,next_invoice_number=excluded.next_invoice_number',(existing['id'] if existing else next_contact_id(c),kind,name,address,contact_name,email,int(enabled),prefix,next_number))
                     if kind=='customer' and 'payment_term_days' in raw:
@@ -519,31 +607,37 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/settings':
                     settings={k:clean(raw.get(k,'')) for k in DEFAULTS}
                     number=int(raw.get('next_number'))
-                    c.execute('BEGIN IMMEDIATE')
-                    last=c.execute('SELECT COALESCE(MAX(sequence_number),0) FROM invoices WHERE contact_id IS NULL').fetchone()[0]
+                    last=c.execute("SELECT COALESCE(MAX(sequence_number),0) FROM invoices WHERE contact_id IS NULL AND number NOT IN (SELECT invoice_id FROM invoice_ownership WHERE counter_kind='own_business')").fetchone()[0]
                     if number<=last or number<1 or number>99999999:raise ValueError('Next number must be higher than all saved invoices.')
                     c.execute('UPDATE settings SET body=?,next_number=? WHERE id=1',(json.dumps(settings),number))
                     return self.reply(200,{'ok':True})
                 if path in ('/api/preview','/api/invoices'):
                     data=invoice(raw)
                     if path=='/api/preview':
+                        if actor['role']!='admin':
+                            contact=c.execute("SELECT * FROM contacts WHERE kind='customer' AND name=?",(data['customer'],)).fetchone()
+                            if not contact:raise ValueError('Choose a saved invoice contact.')
+                            data.update(customer_address=contact['address'],customer_contact_name=contact['contact_name'],customer_email=contact['email'])
                         contact_payment_terms(c,data)
-                        validate_venues(c,data)
-                        settings=json.loads(c.execute('SELECT body FROM settings').fetchone()[0])
+                        validate_venues(c,data,actor=actor)
+                        settings=accounts.issuer(c,actor)
                         return self.reply(200,generate(data,settings,'DRAFT'),'application/pdf','Invoice-preview.pdf')
-                    token=clean(raw.get('token',''),100)
+                    token=clean(raw.get('token',''),64)
                     if not token:raise ValueError('Missing save token')
-                    c.execute('BEGIN IMMEDIATE')
+                    raw=dict(raw,token='user:'+str(actor['id'])+':'+token)
+                    token=raw['token']
                     old=c.execute('SELECT number,display_number,pdf FROM invoices WHERE token=?',(token,)).fetchone()
                     if old:
                         c.commit()
                         invoice_mail.kick(connection)
                         return self.reply(200,saved_result(old['number'],old['display_number'],old['pdf'],invoice_mail.status(c,old['number'])))
-                    identifier,display,pdf=save_invoice(c,raw)
+                    actor=accounts.require(c,self.headers,True)
+                    identifier,display,pdf=save_invoice(c,raw,actor)
                     c.commit()
                     invoice_mail.kick(connection)
                     return self.reply(201,saved_result(identifier,display,pdf,invoice_mail.status(c,identifier)))
             self.reply(404,{'error':'Not found'})
+        except accounts.AccessError as e:self.reply(e.status,{'error':str(e)})
         except (ValueError,TypeError,KeyError) as e:self.reply(400,{'error':str(e)})
         except Exception:
             logging.exception('Request failed');self.reply(500,{'error':'Unable to generate or save the invoice. Your number has not advanced. Check container logs.'})

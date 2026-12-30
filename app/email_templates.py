@@ -166,7 +166,7 @@ def render(subject,body,values):
 def snapshot(c,identifier):
     row=c.execute('SELECT body,settings,display_number FROM invoices WHERE number=?',(identifier,)).fetchone()
     if row is None:raise ValueError('Save the invoice before queueing email.')
-    template=get(c);settings=json.loads(row['settings']);settings['business']=os.getenv('BUSINESS_NAME','').strip() or settings.get('business','')
+    template=get(c);settings=json.loads(row['settings']);settings['business']=settings.get('business','') if settings.get('_profile') else os.getenv('BUSINESS_NAME','').strip() or settings.get('business','')
     values=context(json.loads(row['body']),settings,row['display_number'])
     result=render(template['subject'],template['html'],values)
     c.execute('INSERT INTO invoice_email_content VALUES(?,?,?,?)',(identifier,result['subject'],result['html'],result['plain']))

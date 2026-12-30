@@ -22,7 +22,7 @@
     restore();document.execCommand('styleWithCSS',false,true);document.execCommand(name,false,value);remember();mark();
   }
   async function request(path,body){
-    const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},body:JSON.stringify(body)});
     const result=await response.json();if(!response.ok)throw Error(result.error||'Template request failed.');return result;
   }
   async function work(action){

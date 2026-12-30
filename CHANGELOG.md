@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.37 — User accounts and business profiles
+
+- Administrator-managed email login, invitations, password reset and 30-day remembered sessions.
+- Shared customers and venues; additional users see and download only their own invoices.
+- Per-user business, address, banking and logo profiles captured on saved invoices.
+- Shared client counters with user prefixes, plus independent user counters when invoicing the configured own-business contact; that recipient allows every saved venue.
+- All invoice and account emails use the existing shared Outlook/SMTP connection.
+- Existing invoices, settings and Microsoft connection are preserved. Initial administrator setup requires ADMIN_SETUP_KEY; account links require PUBLIC_URL.
+- Local administrator recovery command and account activity log.
+
 ## v0.36 — 23 October 2026
 
 - Edit venues by their saved ID so renaming keeps the same record, contact assignment and invoice dropdown selection instead of creating another venue.

@@ -27,6 +27,9 @@ harness = r'''
   const check = (value, message) => { if (!value) throw Error(message); };
   try {
     await wait(() => el('email-template-status').textContent.includes('Saved template loaded'));
+    document.querySelector('[data-tab="users"]').click();
+    await wait(()=>el('user-list').textContent.includes('ci-admin@example.com'));
+    check(el('own-business-contact')&&!el('user-form').hidden,'Account management missing');
     document.querySelector('[data-tab="create"]').click();
     const customer=document.getElementById('customer');customer.value='Numbering Test';customer.dispatchEvent(new Event('change'));
     const venue=document.querySelector('.service .venue');
@@ -38,11 +41,11 @@ harness = r'''
     service.querySelector('.description').value='Synthetic service';service.querySelector('.fee').value='100';
     const draft=payload();
     check(draft.lines[0].new_venue.name==='Browser New Hall' && !('venue_id' in draft.lines[0]), 'Inline venue payload invalid');
-    const preview=await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(draft)});
+    const preview=await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},body:JSON.stringify(draft)});
     check(preview.ok,'Inline venue PDF preview failed');await preview.arrayBuffer();
     const before=await (await fetch('/api/state')).json();
     check(!before.contacts.some(c=>c.name==='Browser New Hall'),'Preview saved venue unexpectedly');
-    const saved=await fetch('/api/invoices',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(draft)});
+    const saved=await fetch('/api/invoices',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},body:JSON.stringify(draft)});
     check(saved.ok,'Inline venue invoice save failed');await saved.json();await load();
     const after=await (await fetch('/api/state')).json();
     const created=after.contacts.find(c=>c.kind==='venue'&&c.name==='Browser New Hall');
@@ -120,3 +123,20 @@ harness = r'''
 '''
 path = Path('/app/static/index.html')
 path.write_text(path.read_text().replace('</body>', harness + '</body>'))
+
+# A fresh Chrome profile signs in through the real login form.
+auth=Path('/app/static/auth.html')
+auth.write_text(auth.read_text().replace('</body>',r'''<script>
+(async()=>{
+ for(let i=0;i<200;i++){
+  if(document.body.dataset.authReady==='true'){
+   document.getElementById('login-email').value='ci-admin@example.com';
+   document.getElementById('login-password').value='ci-admin-long-password';
+   document.getElementById('remember').checked=true;
+   document.getElementById('login-form').requestSubmit();return;
+  }
+  await new Promise(resolve=>setTimeout(resolve,50));
+ }
+ document.body.dataset.editorTest='login-timeout';
+})();
+</script></body>'''))

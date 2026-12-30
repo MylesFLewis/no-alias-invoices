@@ -264,6 +264,8 @@ class MicrosoftConnectionTests(ConnectionFixture):
 class MicrosoftEndpointTests(ConnectionFixture):
     def setUp(self):
         super().setUp();importlib.reload(app)
+        from auth_fixture import administrator
+        self.auth=administrator()
         self.kick=patch('app.invoice_mail.kick');self.kick.start()
         class QuietHandler(app.Handler):
             def log_message(self,*args):pass
@@ -273,7 +275,7 @@ class MicrosoftEndpointTests(ConnectionFixture):
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join();self.kick.stop();super().tearDown()
     def post(self,action,body=None,origin=None,content_type='application/json'):
-        headers={'Content-Type':content_type}
+        headers={**self.auth,'Content-Type':content_type}
         if origin:headers['Origin']=origin
         request=Request(self.url+'/api/microsoft/'+action,data=json.dumps(body or {'owner':OWNER}).encode(),headers=headers)
         try:
@@ -291,7 +293,7 @@ class MicrosoftEndpointTests(ConnectionFixture):
         self.assertEqual(self.post('disconnect',{'confirmed':True})[0],400)
         with app.connection() as c:c.execute('DELETE FROM invoice_mail')
         self.assertEqual(self.post('confirm',{'owner':OWNER,'username':'owner@example.com','confirmed':True})[0],200)
-        with urlopen(self.url+'/api/state') as response:state=json.loads(response.read())
+        with urlopen(Request(self.url+'/api/state',headers=self.auth)) as response:state=json.loads(response.read())
         self.assertEqual(state['microsoft']['username'],'owner@example.com');self.assertNotIn('PRIVATE',json.dumps(state))
         self.assertEqual(self.post('disconnect',{'confirmed':True})[0],200)
         self.assertIsNone(graph.connection_info())

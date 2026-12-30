@@ -31,8 +31,13 @@ def uk(value): return date.fromisoformat(value).strftime('%d/%m/%Y')
 def money(pence): return f'£{Decimal(pence)/100:,.2f}'
 
 
-def company_logo(document):
-    source = os.getenv('COMPANY_LOGO', '').strip()
+def company_logo(document,source=None,clear=False):
+    source = os.getenv('COMPANY_LOGO', '').strip() if source is None else source
+    if clear and not source:
+        for part in [document.part]+[part for section in document.sections for part in (section.header.part,section.footer.part)]:
+            for drawing in part.element.xpath('.//w:drawing | .//w:pict'):
+                drawing.getparent().remove(drawing)
+        return
     if not source:
         return  # Keep the template's existing logo.
     try:
@@ -186,10 +191,10 @@ def generate(data, settings, number):
             if rid in d.part.rels:
                 value=settings[key]
                 d.part.rels[rid]._target=('mailto:'+value if key=='email' else (value if value.startswith(('http://','https://')) else 'https://'+value)) if value else ''
-    business = os.getenv('BUSINESS_NAME', '').strip()
+    business = settings.get('business','') if settings.get('_profile') else os.getenv('BUSINESS_NAME', '').strip()
     if business:
         text(d.paragraphs[1], business)
-    company_logo(d)
+    company_logo(d,settings.get('logo',''),clear=True) if settings.get('_profile') else company_logo(d)
     # ISO dates sort chronologically; Python's stable sort retains same-day order.
     lines = sorted(data['lines'], key=lambda line: date.fromisoformat(line['date']))
     table = d.tables[0]

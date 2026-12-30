@@ -59,6 +59,8 @@ class TemplateUnitTests(unittest.TestCase):
         self.assertIn('16/10/2026',sample['plain']);self.assertIn('30/10/2026',sample['plain']);self.assertIn('£200.00',sample['plain'])
 
 
+from auth_fixture import administrator
+
 class TemplateEndpointTests(unittest.TestCase):
     def setUp(self):
         self.environment=dict(os.environ);self.temp=tempfile.TemporaryDirectory()
@@ -66,6 +68,7 @@ class TemplateEndpointTests(unittest.TestCase):
             SMTP_SECURITY='starttls',SMTP_FROM='sender@example.com',SMTP_USERNAME='user',SMTP_PASSWORD='fake-password')
         os.environ.pop('BUSINESS_NAME',None)
         importlib.reload(app)
+        self.auth=administrator()
         self.kick=patch('app.invoice_mail.kick');self.kick.start()
         self.generate=patch('app.generate',return_value=b'%PDF exact saved invoice');self.generate.start()
         class QuietHandler(app.Handler):
@@ -79,7 +82,7 @@ class TemplateEndpointTests(unittest.TestCase):
         self.server.shutdown();self.server.server_close();self.thread.join();self.kick.stop();self.generate.stop()
         os.environ.clear();os.environ.update(self.environment);self.temp.cleanup()
     def request(self,path,body=None,origin=None):
-        headers={'Content-Type':'application/json'} if body is not None else {}
+        headers={**self.auth,**({'Content-Type':'application/json'} if body is not None else {})}
         if origin:headers['Origin']=origin
         request=Request(self.url+path,data=json.dumps(body).encode() if body is not None else None,headers=headers)
         try:

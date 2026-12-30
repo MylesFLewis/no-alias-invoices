@@ -11,6 +11,8 @@ class BookingImportTests(unittest.TestCase):
         self.env=dict(os.environ);self.temp=tempfile.TemporaryDirectory()
         os.environ.update(DATA_DIR=self.temp.name,BOOKINGS_API_KEY='a'*64,EMAIL_PROVIDER='smtp',SMTP_HOST='smtp.example.com',SMTP_PORT='587',SMTP_SECURITY='starttls',SMTP_FROM='sender@example.com')
         importlib.reload(app)
+        from auth_fixture import administrator
+        self.auth=administrator()
         self.gen=patch('app.generate',return_value=b'%PDF saved booking');self.gen.start()
         self.kick=patch('app.invoice_mail.kick');self.kick.start()
         class Quiet(app.Handler):
@@ -78,7 +80,7 @@ class BookingImportTests(unittest.TestCase):
         p['contact']={'mode':'existing','id':1};p,_=self.reviewed(p);self.assertEqual(self.post('create',p)[0],201);self.assertEqual(self.counts(),(2,1,1))
     def test_removal_tombstone_survives_key_rotation(self):
         p,_=self.reviewed();result=self.post('create',p)[1]
-        req=Request(self.base+'/api/invoices/remove-latest-test',data=json.dumps({'id':result['id'],'confirm':result['number']}).encode(),headers={'Content-Type':'application/json'})
+        req=Request(self.base+'/api/invoices/remove-latest-test',data=json.dumps({'id':result['id'],'confirm':result['number']}).encode(),headers={**self.auth,'Content-Type':'application/json'})
         with urlopen(req) as r:self.assertEqual(r.status,200)
         self.assertTrue(self.post('status')[1]['removed']);os.environ['BOOKINGS_API_KEY']='b'*64
         self.assertTrue(self.post('create',p)[1]['removed']);self.assertEqual(self.counts(),(1,0,0))

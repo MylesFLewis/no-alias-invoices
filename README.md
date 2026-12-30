@@ -44,7 +44,7 @@ A failed build leaves the published `latest` image in place. To roll back, edit 
 
 ## Local operation
 
-The web app has no login. Keep it on your trusted LAN or WireGuard VPN. No public router port or reverse proxy is required. The interface uses no external assets. PDF conversion runs in the container.
+The web app requires an administrator or user login. Keep it on your trusted LAN or WireGuard VPN. No public router port or reverse proxy is required. The interface uses no external assets. PDF conversion runs in the container.
 
 Source: [GitHub container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 
@@ -130,7 +130,7 @@ For an existing Unraid container, add these **Variable** entries under Edit → 
 | `SMTP_PASSWORD` | Your mail account/app password |
 | `SMTP_FROM` | One sender email address permitted by the provider |
 
-Credentials are read from container environment variables, not stored in the invoice database or returned by the API. Both username and password must be supplied together; leaving both blank supports a trusted TLS relay. TLS certificate verification is required with no unencrypted fallback. SMTP server acceptance does not prove inbox delivery: recipient filters, bounces and provider attachment limits still apply. Check your provider's SMTP settings and use an app password if required. Do not publish credential screenshots or export populated container templates publicly. The app has no login and must remain on your trusted LAN/WireGuard VPN.
+Credentials are read from container environment variables, not stored in the invoice database or returned by the API. Both username and password must be supplied together; leaving both blank supports a trusted TLS relay. TLS certificate verification is required with no unencrypted fallback. SMTP server acceptance does not prove inbox delivery: recipient filters, bounces and provider attachment limits still apply. Check your provider's SMTP settings and use an app password if required. Do not publish credential screenshots or export populated container templates publicly. The app requires login and should remain on your trusted LAN/WireGuard VPN.
 
 History shows queued, sending, accepted by mail server, failed or delivery uncertain, with the original recipient. A saved invoice and its email job are committed together. Email failures do not roll back an already saved invoice or consume another number. Repeating a save with the same save token returns the existing invoice and never queues another email, even if the checkbox changes. The contact's saved email is checked again during creation; changed recipient details require refreshing the form. Later contact edits do not redirect queued mail. Unticked invoices cannot be emailed through a repeated save request.
 
@@ -142,7 +142,7 @@ For v0.26 onward, commit reviewed text changes under `app/` and increment `app/V
 
 ## Connect Microsoft in Settings (v0.30)
 
-Outlook.com/Hotmail personal accounts can use Microsoft Graph instead of password-based SMTP. The invoice app remains local-only with no login: keep its interface on a trusted LAN or WireGuard VPN. Microsoft sign-in does not add administrator login to the invoice app.
+Outlook.com/Hotmail personal accounts can use Microsoft Graph instead of password-based SMTP. Keep the invoice app on a trusted LAN or WireGuard VPN. App login is separate from Microsoft mailbox authorisation; users share the administrator’s connected sending mailbox.
 
 ### One registration, separate servers
 
@@ -231,3 +231,45 @@ In Venues, **Add venue** always creates a new record. A duplicate name (ignoring
 Use a saved venue's **Edit** button to load that record. **Save venue changes** updates that record by ID, so changing the name/address keeps the same venue, assignment and invoice dropdown selection. Use **Cancel edit** to discard the edit and return to adding. A successful save returns the form to Add venue. If the venue changes in another window after opening Edit, the stale save is rejected; reopen Edit to review current values. A deleted venue ID cannot turn into a new record on save. Existing legacy names differing only by case are retained and can be renamed individually to distinct names.
 
 Previously saved invoice details, PDFs and email snapshots remain unchanged. Existing data is not automatically renamed, merged or deleted. Inline Add new venue details on invoices still saves atomically with invoice completion. CSV import retains its explicit preview and update-by-name behavior. Contact editing is unchanged. No new settings or storage changes are required.
+
+## User accounts and business profiles (v0.37)
+
+### Upgrade and initial administrator
+
+Keep the existing `/data` Appdata mapping, PDF folder and Microsoft settings. Do not delete or recreate Appdata. Add these container variables before opening the updated app:
+
+| Variable | Value |
+| --- | --- |
+| `ADMIN_SETUP_KEY` | A new random secret of at least 24 characters, used once for initial administrator setup |
+| `PUBLIC_URL` | The exact app origin users open, including scheme and port, e.g. `http://192.168.1.10:8085` or your private HTTPS hostname; no path |
+| `COOKIE_SECURE` | Optional `true` to require HTTPS cookies; automatically enabled for an HTTPS `PUBLIC_URL` |
+
+Generate a setup key locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Keep it private. Open the app and enter the key, administrator email and a password of at least 12 characters. All existing invoices belong to this administrator. Existing contacts, settings, numbering and Microsoft authorisation are retained. Once setup is complete, remove `ADMIN_SETUP_KEY` from the container; it cannot create another administrator or reset passwords.
+
+The URL must work for each user and from email links. LAN addresses require LAN/VPN access. Keep using the same hostname to preserve remembered login; use HTTPS when the connection crosses an untrusted network. The browser can save the password using its normal password manager/autofill. “Keep me signed in” retains a revocable session for up to 30 days, with a seven-day inactivity limit. An unticked session lasts up to 12 hours with a one-hour inactivity limit. Signing out or disabling an account revokes its access; resetting a password revokes that user’s existing sessions.
+
+### Add an additional user
+
+1. Ensure the administrator’s Outlook connection works in Settings.
+2. Add your own business as a customer contact with the email address that should receive invoices from additional users.
+3. In **Users**, select that contact as **Your own business contact**.
+4. Enter the user’s login email, unique invoice prefix (for example `JS-`) and their business/address/bank details. Optional logo paths are inside the container, e.g. `/data/worker-logo.png`; blank removes the administrator logo for that user.
+5. Choose **Create user and email invitation**. The user opens the email link, chooses a password and signs in. Links expire after 30 minutes; **Resend invitation** issues a replacement and invalidates the old link.
+
+Only the administrator manages settings, users, business profiles, existing contacts/venues, imports, backups and test-invoice removal. Additional users can add shared customers/venues, create invoices and view/download/retry email for their own invoices. They cannot see another user’s history or PDFs. Shared contacts and venue addresses remain visible to every user. Administrators see all invoices; account activity records logins, account changes and invoice creation. Disable access when someone leaves; retain their invoices and profile history.
+
+| Invoice recipient | Available venues for an additional user | Numbering |
+| --- | --- | --- |
+| Configured own-business contact | All saved venues, regardless of assignment | Separate counter per user, e.g. `JS-0001` |
+| Client with separate numbering | Venues assigned to that client | Existing shared client counter, e.g. `JS-LEA0070`, then `AB-LEA0071`, then administrator `LEA0072` |
+| Other client | Venues assigned to that client | Existing shared main counter with user prefix |
+
+The additional user’s prefix is always added. Creating a user does not reset client/main counters. The administrator keeps existing numbering and venue behaviour. Each PDF and queued email captures the issuing user’s details when saved, so later profile changes do not alter earlier invoices or retries. Profile business details identify the issuer; all outgoing emails still use the administrator’s shared connected Outlook/SMTP mailbox. The selected Invoice to contact supplies the recipient email, including your own business when selected. Booking imports continue to create administrator-owned invoices through their existing bearer-key integration.
+
+### Password recovery and backups
+
+**Forgot password?** emails a single-use link through the connected shared mailbox. Requests show the same message for existing and unknown addresses. The Users screen displays the latest account email state; refresh it after sending. If delivery fails, fix the mailbox connection and resend the invitation/reset. Uncertain submissions are not automatically retried.
+
+If the administrator cannot log in and mailbox recovery is unavailable, use the Unraid container console, or run `docker exec -it no-alias-invoices python /app/recover_admin.py`. It prompts privately for a new password and revokes administrator sessions. It requires access to the container’s private Appdata; it does not disclose passwords or email reset tokens.
+
+Back up the entire Appdata folder while the container is stopped, including `invoices.sqlite3`, `account-mail-key`, Microsoft token cache, private template, logos and exported PDFs. The Settings database download contains accounts and invoice history but is not a replacement for the full Appdata backup. Keep backups private.

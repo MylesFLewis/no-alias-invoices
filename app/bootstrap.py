@@ -4,11 +4,14 @@ import os
 import re
 import runpy
 from email.message import EmailMessage
-from email.utils import formatdate
+from email.utils import formatdate,make_msgid
 
 import invoice_mail
 import microsoft_graph
 import mail_diagnostics as diagnostics
+import user_accounts
+import smtplib,ssl
+from html import escape
 
 _original_config = invoice_mail.config
 _original_status = invoice_mail.configuration_status
@@ -113,7 +116,30 @@ def deliver(job, pdf, number, settings):
     )
 
 
+def deliver_account_message(recipient,link,purpose):
+    options=config();message=EmailMessage();message['Date']=formatdate(localtime=False);message['Message-ID']=make_msgid()
+    message['From']=options['sender'];message['To']=invoice_mail.address(recipient)
+    message['Subject']='Set your invoice app password' if purpose=='invite' else 'Reset your invoice app password'
+    text='Use this private link to choose your invoice app password. It expires in 30 minutes and can be used once. If you did not request this, you can ignore it.\n\n'+link
+    message.set_content(text);message.add_alternative('<p>Use the link below to choose your invoice app password. It expires in 30 minutes and can be used once.</p><p><a href="'+escape(link,quote=True)+'">Choose password</a></p><p>If you did not request this, you can ignore it.</p>',subtype='html')
+    if _provider()=='microsoft_graph':
+        if microsoft_graph.send_mime(options['client_id'],message.as_bytes())!=202:raise ValueError('Account email was not accepted.')
+        return
+    server=None
+    try:
+        if options['security']=='ssl':server=smtplib.SMTP_SSL(options['host'],options['port'],timeout=10,context=ssl.create_default_context())
+        else:
+            server=smtplib.SMTP(options['host'],options['port'],timeout=10);server.ehlo();server.starttls(context=ssl.create_default_context());server.ehlo()
+        if options['username']:server.login(options['username'],options['password'])
+        if server.send_message(message,from_addr=options['sender'],to_addrs=[recipient]):raise ValueError('Account email recipient rejected.')
+    finally:
+        if server:
+            try:server.quit()
+            except Exception:server.close()
+
+
 def install():
+    user_accounts.send_notice=deliver_account_message
     invoice_mail.config = config
     invoice_mail.configuration_status = configuration_status
     invoice_mail.deliver = deliver

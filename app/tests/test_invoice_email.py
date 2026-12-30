@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import app
 import invoice_mail as mail
+from auth_fixture import administrator
 
 
 class InvoiceEmailTests(unittest.TestCase):
@@ -23,6 +24,7 @@ class InvoiceEmailTests(unittest.TestCase):
         os.environ.update(DATA_DIR=self.temp.name,SMTP_HOST='smtp.example.com',SMTP_PORT='587',
             SMTP_SECURITY='starttls',SMTP_USERNAME='test-user',SMTP_PASSWORD='test-secret',SMTP_FROM='sender@example.com')
         importlib.reload(app)
+        self.auth=administrator()
         self.kick=patch('app.invoice_mail.kick');self.kick.start()
         self.pdf=patch('app.generate',return_value=b'%PDF saved invoice');self.generate=self.pdf.start()
         class QuietHandler(app.Handler):
@@ -38,7 +40,7 @@ class InvoiceEmailTests(unittest.TestCase):
         self.temp.cleanup()
     def request(self,path,body=None,headers=None):
         request=Request(self.url+path,data=None if body is None else json.dumps(body).encode(),
-                        headers=headers or ({'Content-Type':'application/json'} if body is not None else {}))
+                        headers={**self.auth,**({'Content-Type':'application/json'} if body is not None else {}),**(headers or {})})
         try:
             with urlopen(request,timeout=5) as response:
                 raw=response.read();return response.status,json.loads(raw) if response.headers['Content-Type']=='application/json' else raw
