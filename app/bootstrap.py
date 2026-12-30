@@ -4,6 +4,7 @@ import os
 import re
 import runpy
 from email.message import EmailMessage
+from email.policy import SMTP
 from email.utils import formatdate,make_msgid
 
 import invoice_mail
@@ -117,11 +118,12 @@ def deliver(job, pdf, number, settings):
 
 
 def deliver_account_message(recipient,link,purpose):
-    options=config();message=EmailMessage();message['Date']=formatdate(localtime=False);message['Message-ID']=make_msgid()
+    options=config();message=EmailMessage(policy=SMTP);message['Date']=formatdate(localtime=False);message['Message-ID']=make_msgid()
     message['From']=options['sender'];message['To']=invoice_mail.address(recipient)
     message['Subject']='Set your invoice app password' if purpose=='invite' else 'Reset your invoice app password'
     text='Use this private link to choose your invoice app password. It expires in 30 minutes and can be used once. If you did not request this, you can ignore it.\n\n'+link
-    message.set_content(text);message.add_alternative('<p>Use the link below to choose your invoice app password. It expires in 30 minutes and can be used once.</p><p><a href="'+escape(link,quote=True)+'">Choose password</a></p><p>If you did not request this, you can ignore it.</p>',subtype='html')
+    # Base64 text parts keep long private URLs intact through mail conversion.
+    message.set_content(text,cte='base64');message.add_alternative('<p>Use the link below to choose your invoice app password. It expires in 30 minutes and can be used once.</p><p><a href="'+escape(link,quote=True)+'">Choose password</a></p><p>If you did not request this, you can ignore it.</p>',subtype='html',cte='base64')
     if _provider()=='microsoft_graph':
         if microsoft_graph.send_mime(options['client_id'],message.as_bytes())!=202:raise ValueError('Account email was not accepted.')
         return

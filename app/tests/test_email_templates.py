@@ -19,6 +19,25 @@ import invoice_mail
 
 
 class TemplateUnitTests(unittest.TestCase):
+    def test_invoice_mime_preserves_long_links_unicode_and_exact_attachment(self):
+        from email import policy
+        from email.parser import BytesParser
+        link='https://invoice.example.test/invoices/'+'a'*180+'?reference=LEA0070&source=email'
+        content={'recipient':'client@example.com','message_id':'<synthetic@example.com>',
+                 'email_subject':'Invoice — £100.00','email_plain':'Invoice £100.00\n'+link,
+                 'email_html':'<p>Invoice £100.00</p><a href="'+link.replace('&','&amp;')+'">View invoice</a>'}
+        pdf=b'%PDF exact saved attachment'
+        message=invoice_mail.message_for(content,pdf,'JS-LEA0070',{},'sender@example.com')
+        wire=message.as_bytes();self.assertNotRegex(wire,br'(?<!\r)\n')
+        parsed=BytesParser(policy=policy.default).parsebytes(wire)
+        self.assertEqual(str(parsed['Subject']),content['email_subject'])
+        for part in parsed.walk():
+            if part.get_content_maintype()=='text':self.assertEqual(part['Content-Transfer-Encoding'],'base64')
+        self.assertIn(link,parsed.get_body(preferencelist=('plain',)).get_content())
+        self.assertIn(link.replace('&','&amp;'),parsed.get_body(preferencelist=('html',)).get_content())
+        attachment=list(parsed.iter_attachments())[0]
+        self.assertEqual(attachment.get_payload(decode=True),pdf)
+        self.assertEqual(attachment.get_filename(),'JS-LEA0070 Invoice.pdf')
     def test_sanitizer_removes_active_content_and_unsafe_urls(self):
         source='''<script>BAD_SCRIPT</script><style>BAD_STYLE</style><iframe src="https://evil.example">BAD_FRAME</iframe>
         <svg><a href="javascript:bad">BAD_SVG</a></svg><form action="https://evil.example"><input></form>

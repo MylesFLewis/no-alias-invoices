@@ -9,6 +9,7 @@ import ssl
 import threading
 import time
 from email.message import EmailMessage
+from email.policy import SMTP
 from email.utils import formatdate, formataddr
 import email_templates
 import mail_diagnostics as diagnostics
@@ -164,10 +165,11 @@ def message_for(job,pdf,number,settings,sender):
         legacy_settings['business']=os.getenv('BUSINESS_NAME','').strip() or settings.get('business','')
         content=email_templates.render(email_templates.DEFAULT_SUBJECT,email_templates.DEFAULT_HTML,
             email_templates.context(body,legacy_settings,number))
-    message=EmailMessage()
+    message=EmailMessage(policy=SMTP)
     message['From']=sender;message['To']=address(job['recipient']);message['Subject']=content['subject']
     message['Message-ID']=job['message_id'];message['Date']=formatdate(usegmt=True)
-    message.set_content(content['plain']);message.add_alternative(content['html'],subtype='html')
+    # Use RFC CRLF serialization and avoid quoted-printable folds inside links.
+    message.set_content(content['plain'],cte='base64');message.add_alternative(content['html'],subtype='html',cte='base64')
     message.add_attachment(pdf,maintype='application',subtype='pdf',filename=number+' Invoice.pdf')
     return message
 

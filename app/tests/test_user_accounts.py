@@ -195,6 +195,41 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(len(list(message.iter_attachments())),0)
         with patch.dict(os.environ,{'EMAIL_PROVIDER':'microsoft_graph'}),patch('bootstrap.config',return_value=options),patch('microsoft_graph.send_mime',return_value=403):
             with self.assertRaises(ValueError):bootstrap.deliver_account_message('worker@example.com',self.url+'/auth/link#private-token','reset')
+    def test_account_links_have_transport_safe_encoding_for_graph_and_smtp(self):
+        import bootstrap
+        from email import policy
+        from email.parser import BytesParser
+        from html.parser import HTMLParser
+        class Links(HTMLParser):
+            def __init__(self):super().__init__();self.urls=[]
+            def handle_starttag(self,tag,attrs):
+                if tag=='a':self.urls.extend(value for name,value in attrs if name=='href')
+        link='http://192.168.1.144:8085/auth/link#'+'a'*64
+        variants=[link,'https://invoices.example.test/auth/link#'+'b'*64]
+        for transport in ('microsoft_graph','smtp'):
+            for purpose in ('invite','reset'):
+                for url in variants:
+                    with self.subTest(transport=transport,purpose=purpose,url_length=len(url)):
+                        if transport=='microsoft_graph':
+                            with patch.dict(os.environ,{'EMAIL_PROVIDER':transport}),patch('bootstrap.config',return_value={'client_id':'shared-registration','sender':'dad@outlook.com'}),patch('microsoft_graph.send_mime',return_value=202) as send:
+                                bootstrap.deliver_account_message('worker@example.com',url,purpose)
+                            wire=send.call_args.args[1]
+                        else:
+                            smtp=MagicMock();smtp.send_message.return_value={}
+                            with patch.dict(os.environ,{'EMAIL_PROVIDER':'smtp'}),patch('bootstrap.smtplib.SMTP',return_value=smtp):
+                                bootstrap.deliver_account_message('worker@example.com',url,purpose)
+                            wire=smtp.send_message.call_args.args[0].as_bytes()
+                        self.assertNotRegex(wire,br'(?<!\r)\n')
+                        self.assertNotRegex(wire,br'\r(?!\n)')
+                        message=BytesParser(policy=policy.default).parsebytes(wire)
+                        self.assertEqual(message.defects,[])
+                        for part in message.walk():
+                            if part.get_content_maintype()=='text':self.assertEqual(part['Content-Transfer-Encoding'],'base64')
+                        plain=message.get_body(preferencelist=('plain',)).get_content()
+                        html=message.get_body(preferencelist=('html',)).get_content();links=Links();links.feed(html)
+                        self.assertIn(url,plain);self.assertIn(url,links.urls)
+                        self.assertTrue(all(value==url for value in links.urls))
+                        self.assertFalse(list(message.iter_attachments()))
     def test_unconfigured_invitation_rolls_back_user_and_prefix(self):
         os.environ['PUBLIC_URL']=''
         code,result=self.request('/api/users',dict(action='create',email='new@example.com',prefix='NEW-',profile={'business':'New Business'}))

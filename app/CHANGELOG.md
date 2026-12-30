@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.38 — Reliable email links
+
+- Use RFC CRLF line endings for MIME messages submitted to Microsoft Graph.
+- Base64-encode plain and HTML text parts to avoid quoted-printable folds inside long invitation, password-reset and invoice links.
+- Test exact link preservation, both mail transports, Unicode content and unchanged PDF attachments.
+- Existing accounts, invoice data, permissions and Microsoft connection remain unchanged. Resend affected invitations/password emails after updating; previous emails cannot be repaired.
+
 ## v0.37 — User accounts and business profiles
 
 - Administrator-managed email login, invitations, password reset and 30-day remembered sessions.

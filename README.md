@@ -273,3 +273,7 @@ The additional user’s prefix is always added. Creating a user does not reset c
 If the administrator cannot log in and mailbox recovery is unavailable, use the Unraid container console, or run `docker exec -it no-alias-invoices python /app/recover_admin.py`. It prompts privately for a new password and revokes administrator sessions. It requires access to the container’s private Appdata; it does not disclose passwords or email reset tokens.
 
 Back up the entire Appdata folder while the container is stopped, including `invoices.sqlite3`, `account-mail-key`, Microsoft token cache, private template, logos and exported PDFs. The Settings database download contains accounts and invoice history but is not a replacement for the full Appdata backup. Keep backups private.
+
+### Email-link correction (v0.38)
+
+Update to v0.38 if an invitation/password email opens a damaged path such as `/auth/=ink` and shows “Please sign in.” The app now submits RFC-formatted MIME with base64 text parts, avoiding quoted-printable line folds inside URLs. No account, data, permissions, mailbox or URL configuration changes are required. After updating, use **Users → Resend invitation** (or **Email password reset**) to replace the affected email and invalidate its previous link. Existing emails keep their old content. Send only the newest link to the intended user and keep its fragment/token private.
