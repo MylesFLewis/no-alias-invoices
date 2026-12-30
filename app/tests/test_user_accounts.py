@@ -177,6 +177,11 @@ class AccountTests(unittest.TestCase):
         send.assert_not_called()
         with app.connection() as c:self.assertEqual(tuple(c.execute('SELECT state,cipher FROM account_mail').fetchone()),('failed',''))
 
+    def test_deleted_client_prefix_cannot_be_reused_after_worker_invoices(self):
+        _,auth=self.user();self.assertEqual(self.client('/api/invoices',self.draft(),auth)[0],201)
+        self.post('/api/contacts/delete',dict(id=self.contact['id'],confirm_name='Client',confirmed=True))
+        code,result=self.request('/api/contacts',dict(kind='customer',name='Replacement',separate_numbering=True,invoice_prefix='LEA',next_invoice_number=1))
+        self.assertEqual(code,400,result);self.assertIn('prefix',result['error'])
     def test_account_email_uses_existing_graph_connection(self):
         import bootstrap
         from email import policy

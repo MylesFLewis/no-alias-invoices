@@ -577,7 +577,7 @@ class Handler(BaseHTTPRequestHandler):
                     contact_id=existing['id'] if existing else -1
                     if enabled:
                         conflict=c.execute('SELECT id FROM contacts WHERE id!=? AND separate_numbering=1 AND invoice_prefix=?',(contact_id,prefix)).fetchone()
-                        used=c.execute('SELECT number FROM invoices WHERE number_prefix=? AND (contact_id IS NULL OR contact_id!=?)',(prefix,contact_id)).fetchone()
+                        used=c.execute('SELECT number FROM invoices WHERE (number_prefix=? OR number IN (SELECT invoice_id FROM invoice_ownership WHERE base_prefix=?)) AND (contact_id IS NULL OR contact_id!=?)',(prefix,prefix,contact_id)).fetchone()
                         if conflict or used:raise ValueError('This prefix is already used by another contact. Choose a different prefix.')
                         last=c.execute('SELECT COALESCE(MAX(sequence_number),0) FROM invoices WHERE contact_id=? AND (number_prefix=? OR number IN (SELECT invoice_id FROM invoice_ownership WHERE base_prefix=?))',(contact_id,prefix,prefix)).fetchone()[0]
                         if next_number<=last:raise ValueError('Next number must be higher than saved invoices for this contact and prefix.')
